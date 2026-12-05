@@ -1,7 +1,9 @@
-name: J5 Kernel Baseline
+name: J5 Kernel v0.2 Module Baseline
 on:
   workflow_dispatch:
   push:
+    branches:
+      - dev/v0.2-module-baseline
     paths:
       - '.github/workflows/build-kernel.yml'
 permissions:
@@ -13,6 +15,8 @@ jobs:
     steps:
       - name: Checkout project
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install host build dependencies
         run: |
           sudo apt-get update
@@ -20,13 +24,23 @@ jobs:
       - name: Fetch upstream kernel and GCC 4.9
         run: |
           mkdir -p artifacts logs
-          git clone --depth 1 --single-branch -b cm-14.1 https://github.com/Galaxy-MSM8916/android_kernel_samsung_msm8916.git kernel
-          git clone --depth 1 --single-branch -b cm-14.1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9.git toolchain
+          # Reproduce the exact v0.1 upstream and toolchain revisions.
+          git init kernel
+          git -C kernel remote add origin https://github.com/Galaxy-MSM8916/android_kernel_samsung_msm8916.git
+          git -C kernel fetch --depth 1 origin a31e07e8e7eb5b44512a12fd01ebef274c654561
+          git -C kernel checkout --detach FETCH_HEAD
+          git init toolchain
+          git -C toolchain remote add origin https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9.git
+          git -C toolchain fetch --depth 1 origin 48ef1e67aa261116d2c244a52a30b8ba044399ff
+          git -C toolchain checkout --detach FETCH_HEAD
+          test "$(git -C kernel rev-parse HEAD)" = a31e07e8e7eb5b44512a12fd01ebef274c654561
+          test "$(git -C toolchain rev-parse HEAD)" = 48ef1e67aa261116d2c244a52a30b8ba044399ff
           echo "CROSS_COMPILE=$GITHUB_WORKSPACE/toolchain/bin/arm-linux-androideabi-" >> "$GITHUB_ENV"
           echo "ARCH=arm" >> "$GITHUB_ENV"
           git -C kernel rev-parse HEAD | tee artifacts/kernel-commit.txt
           git -C toolchain rev-parse HEAD | tee artifacts/toolchain-commit.txt
           toolchain/bin/arm-linux-androideabi-gcc --version | tee artifacts/compiler.txt
+          toolchain/bin/arm-linux-androideabi-ld --version | tee artifacts/binutils.txt
       - name: Fix camera CSID header search path
         working-directory: kernel
         run: |
@@ -51,37 +65,66 @@ jobs:
           grep -qx 'CONFIG_MACH_J5LTE_EUR_OPEN=y' .config
           grep -qx 'CONFIG_ARCH_MSM8916=y' .config
           grep -qx 'CONFIG_MSM_KGSL=y' .config
+          cp .config ../artifacts/kernel-v01-reference.config
+          # Only the module/diagnostic configuration group changes in this experiment.
+          bash scripts/config --enable MODULES --enable MODULE_UNLOAD --enable MODVERSIONS \
+            --module GATOR --module OPROFILE --module SPI_SPIDEV --module INPUT_EVBUG \
+            --enable IKCONFIG --enable IKCONFIG_PROC
+          make HOSTCC="gcc -fcommon" olddefconfig 2>&1 | tee ../logs/olddefconfig.log
+          # Fail rather than silently overriding unmet Kconfig dependencies.
+          for opt in MODULES MODULE_UNLOAD MODVERSIONS IKCONFIG IKCONFIG_PROC MACH_J5LTE_EUR_OPEN ARCH_MSM8916 MSM_KGSL; do
+            grep -qx "CONFIG_${opt}=y" .config || { echo "Missing required CONFIG_${opt}=y"; exit 1; }
+          done
+          for opt in GATOR OPROFILE SPI_SPIDEV INPUT_EVBUG; do
+            grep -qx "CONFIG_${opt}=m" .config || { echo "Missing required CONFIG_${opt}=m"; exit 1; }
+          done
           cp .config ../artifacts/kernel.config
+          diff -u ../artifacts/kernel-v01-reference.config .config > ../artifacts/config-diff.patch || test "$?" -eq 1
+          cat ../artifacts/config-diff.patch
       - name: Compile kernel
         working-directory: kernel
         run: |
           set -o pipefail
           make -j"$(nproc)" HOSTCC="gcc -fcommon" zImage 2>&1 | tee ../logs/kernel-build.log
           make -j"$(nproc)" HOSTCC="gcc -fcommon" dtbs 2>&1 | tee ../logs/dtb-build.log
+          make -j"$(nproc)" HOSTCC="gcc -fcommon" modules 2>&1 | tee ../logs/modules-build.log
       - name: Collect and verify build outputs
         working-directory: kernel
         run: |
           set -o pipefail
           test -s arch/arm/boot/zImage
-          cp arch/arm/boot/zImage System.map ../artifacts/
-          make -s kernelrelease > ../artifacts/kernel-release.txt
+          cmp .config ../artifacts/kernel.config
+          test -s vmlinux
+          test -s Module.symvers
+          cp arch/arm/boot/zImage System.map vmlinux Module.symvers ../artifacts/
+          # Keep new modules as build artifacts only; never install/load them on the phone.
+          for module in gator oprofile spidev evbug; do
+            test -n "$(find . -type f -name "$module.ko" -print -quit)" || { echo "Missing $module.ko"; exit 1; }
+          done
+          find . -type f -name '*.ko' -print | LC_ALL=C sort > ../artifacts/module-list.txt
+          tar -czf ../artifacts/kernel-modules.tar.gz -T ../artifacts/module-list.txt
+          bash scripts/extract-ikconfig arch/arm/boot/zImage > ../artifacts/embedded.config
+          cmp .config ../artifacts/embedded.config
+          git diff --check
+          git diff > ../artifacts/build-fixes.patch
+          make -s HOSTCC="gcc -fcommon" kernelrelease > ../artifacts/kernel-release.txt
           find arch/arm/boot/dts -type f -name '*.dtb' -print | tee ../artifacts/dtb-list.txt
           test -s ../artifacts/dtb-list.txt
           tar -czf ../artifacts/device-trees.tar.gz -T ../artifacts/dtb-list.txt
           file ../artifacts/zImage vmlinux
           "${CROSS_COMPILE}readelf" -h vmlinux | tee ../artifacts/elf-header.txt
           grep -q 'ELF32' ../artifacts/elf-header.txt
-          (cd ../artifacts && sha256sum zImage System.map kernel.config device-trees.tar.gz > SHA256SUMS)
+          (cd ../artifacts && sha256sum zImage System.map vmlinux Module.symvers kernel.config kernel-v01-reference.config embedded.config config-diff.patch device-trees.tar.gz kernel-modules.tar.gz build-fixes.patch > SHA256SUMS)
       - name: Upload kernel artifacts (not flashable)
         uses: actions/upload-artifact@v4
         with:
-          name: j5lte-kernel-v0.1-raw
+          name: j5lte-kernel-v0.2-module-baseline-raw
           path: artifacts/
           if-no-files-found: error
       - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: j5lte-build-logs
+          name: j5lte-v0.2-build-logs
           path: logs/
           if-no-files-found: warn
