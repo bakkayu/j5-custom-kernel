@@ -145,6 +145,153 @@ def probe(name, stub, kernel=None, seconds=1):
                         proc.kill()
                         proc.wait()
 
+
+class GDB:
+    """Minimal local RSP client; only hardware breakpoint, continue and interrupt."""
+    def __init__(self, path, proc):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(10)
+        deadline = time.monotonic() + 15
+        while True:
+            if proc.poll() is not None:
+                raise RuntimeError("QEMU exited before GDB")
+            try:
+                self.sock.connect(str(path))
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("GDB socket not ready")
+                time.sleep(0.1)
+        self.sock.settimeout(10)
+
+    def byte(self):
+        b = self.sock.recv(1)
+        if not b:
+            raise RuntimeError("GDB disconnected")
+        return b
+
+    def send(self, payload):
+        data = payload.encode("ascii")
+        self.sock.sendall(b"$" + data + b"#" + ("%02x" % (sum(data) & 255)).encode())
+        if self.byte() != b"+":
+            raise RuntimeError("GDB did not acknowledge packet")
+
+    def receive(self):
+        while self.byte() != b"$":
+            pass
+        data = bytearray()
+        while True:
+            b = self.byte()
+            if b == b"#":
+                break
+            data.extend(b)
+            if len(data) > 4096:
+                raise RuntimeError("oversized GDB packet")
+        checksum = self.byte() + self.byte()
+        if int(checksum, 16) != sum(data) & 255:
+            raise RuntimeError("GDB checksum mismatch")
+        self.sock.sendall(b"+")
+        return data.decode("ascii")
+
+    def command(self, payload):
+        self.send(payload)
+        return self.receive()
+
+    def until_break(self, address, seconds):
+        if self.command("Z1,%x,4" % address) != "OK":
+            raise RuntimeError("hardware breakpoint not supported")
+        self.send("c")
+        self.sock.settimeout(seconds)
+        try:
+            reply = self.receive()
+            return {"timed_out": False, "stop_reply": reply}
+        except socket.timeout:
+            self.sock.sendall(b"\x03")
+            self.sock.settimeout(10)
+            return {"timed_out": True, "stop_reply": self.receive()}
+
+    def close(self):
+        self.sock.close()
+
+def snapshot(q, tmp, name, size):
+    file = tmp / (name + ".bin")
+    q.call("pmemsave", val=DEST, size=size, filename=str(file))
+    return file.read_bytes()
+
+def page_evidence(data, expected):
+    total = 0
+    matches = []
+    for offset in range(0, len(expected) - PAGE + 1, PAGE):
+        page = expected[offset:offset+PAGE]
+        if len(set(page)) <= 1:
+            continue
+        total += 1
+        if data[offset:offset+PAGE] == page:
+            matches.append(offset // PAGE)
+    return {"nonuniform_pages": total, "matching_pages": len(matches),
+            "matched_first_32": [n for n in matches if n < 32],
+            "last_matching_page": matches[-1] if matches else None,
+            "exact_image": data[:len(expected)] == expected}
+
+def checkpoint(name, stub, kernel=None, expected=None):
+    """Break before first instruction at the kernel entry, not after boot."""
+    with tempfile.TemporaryDirectory(prefix="j5-entry-") as tmp:
+        tmp = Path(tmp)
+        args = ["qemu-system-arm", "-M", "vexpress-a15,secure=off",
+                "-cpu", "cortex-a15", "-accel", "tcg", "-smp", "1", "-m", "512M",
+                "-display", "none", "-monitor", "none", "-nic", "none",
+                "-serial", f"file:{OUT / (name + '.entry.serial.log')}",
+                "-no-reboot", "-no-shutdown", "-S", "-qmp", f"unix:{tmp / 'qmp'},server=on,wait=off",
+                "-chardev", f"socket,path={tmp / 'gdb'},server=on,wait=off,id=gdb0",
+                "-gdb", "chardev:gdb0",
+                "-device", f"loader,file={stub.resolve()},addr=0x88000000,force-raw=on,cpu-num=0"]
+        if kernel is not None:
+            args += ["-device", f"loader,file={kernel.resolve()},addr=0x84000000,force-raw=on"]
+        address = DEST if kernel is not None else 0x8800000c
+        size = len(expected) if expected is not None else PAGE
+        (OUT / f"{name}.entry.command.json").write_text(json.dumps(args, indent=2) + "\n")
+        with (OUT / f"{name}.entry.qemu.log").open("wb") as log:
+            proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT,
+                                    env={**os.environ, "QEMU_AUDIO_DRV": "none"},
+                                    preexec_fn=limit_files)
+            q = g = None
+            try:
+                q = QMP(tmp / "qmp", proc)
+                g = GDB(tmp / "gdb", proc)
+                before = snapshot(q, tmp, "before", size)
+                result = g.until_break(address, 40)
+                regs = q.call("human-monitor-command", **{"command-line": "info registers"})
+                (OUT / f"{name}.entry.registers.txt").write_text(regs)
+                import re
+                pc = re.search(r"\bR15=([0-9a-fA-F]+)", regs)
+                result["pc"] = hex(int(pc.group(1),16)) if pc else None
+                result["breakpoint"] = hex(address)
+                result["hit"] = not result["timed_out"] and result["pc"] == hex(address) and result["stop_reply"].startswith(("T05","S05"))
+                after = snapshot(q, tmp, "after", size)
+                if expected is None:
+                    result["control_marker"] = before[:4] == bytes(4) and after[:4] == struct.pack("<I",0x4a354c42)
+                else:
+                    result["before"] = page_evidence(before, expected)
+                    result["after"] = page_evidence(after, expected)
+                    result["entry_confirmed"] = result["hit"] and not result["before"]["exact_image"] and result["after"]["exact_image"]
+                print("CHECKPOINT " + name + " " + json.dumps(result), flush=True)
+                print(regs, flush=True)
+                return result
+            finally:
+                # Terminate while stopped; closing GDB must not be used to resume.
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                if g is not None:
+                    g.close()
+                if q is not None:
+                    q.close()
+
+
 def matches(data, expected):
     return sum(data[i:i+PAGE] == expected[i:i+PAGE] and len(set(expected[i:i+PAGE])) > 1
                for i in range(0, WINDOW, PAGE))
@@ -155,6 +302,9 @@ def main():
     if before[:4] != bytes(4) or after[:4] != struct.pack("<I", 0x4a354c42):
         raise RuntimeError("ARM execution/RAM positive control failed")
     print("PASS: ARM CPU execution and physical RAM observation", flush=True)
+    entry_control = checkpoint("control", Path("lab/control.bin"))
+    if not entry_control["hit"] or not entry_control["control_marker"]:
+        raise RuntimeError("hardware breakpoint positive control failed")
     results = []
     for name in ("v01", "v02"):
         kernel = Path(name) / "zImage"
@@ -173,9 +323,10 @@ def main():
                        "sampled_pages": WINDOW // PAGE})
         if initial == 0 and final >= 64:
             result["qemu_decompression"] = "observed"
+        result["entry_checkpoint"] = checkpoint(name, Path("lab/boot.bin"), kernel, raw)
         print(json.dumps(result, ensure_ascii=True), flush=True)
         results.append(result)
-    report = {"control": "pass", "machine": "vexpress-a15 / Cortex-A15 / TCG",
+    report = {"control": "pass", "entry_control": entry_control, "machine": "vexpress-a15 / Cortex-A15 / TCG",
               "limitations": ["No Qualcomm peripherals, DTB, Android ramdisk, bootloader or GPU",
                               "Kernel loaded at a synthetic address; r2 is zero",
                               "Memory evidence tests decompression only, not start_kernel or Android boot",
