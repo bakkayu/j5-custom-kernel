@@ -1,0 +1,71 @@
+name: J5 Kernel Baseline
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-kernel.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libncurses-dev libelf-dev
+      - name: Fetch upstream kernel and GCC 4.9
+        run: |
+          mkdir -p artifacts logs
+          git clone --depth 1 --single-branch -b cm-14.1 https://github.com/Galaxy-MSM8916/android_kernel_samsung_msm8916.git kernel
+          git clone --depth 1 --single-branch -b cm-14.1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9.git toolchain
+          echo "CROSS_COMPILE=$GITHUB_WORKSPACE/toolchain/bin/arm-linux-androideabi-" >> "$GITHUB_ENV"
+          echo "ARCH=arm" >> "$GITHUB_ENV"
+          git -C kernel rev-parse HEAD | tee artifacts/kernel-commit.txt
+          git -C toolchain rev-parse HEAD | tee artifacts/toolchain-commit.txt
+          toolchain/bin/arm-linux-androideabi-gcc --version | tee artifacts/compiler.txt
+      - name: Configure J5 LTE kernel
+        working-directory: kernel
+        run: |
+          set -o pipefail
+          make HOSTCC="gcc -fcommon" msm8916_sec_defconfig VARIANT_DEFCONFIG=msm8916_sec_j5lte_eur_defconfig SELINUX_DEFCONFIG=selinux_defconfig 2>&1 | tee ../logs/configure.log
+          grep -qx 'CONFIG_MACH_J5LTE_EUR_OPEN=y' .config
+          grep -qx 'CONFIG_ARCH_MSM8916=y' .config
+          grep -qx 'CONFIG_MSM_KGSL=y' .config
+          cp .config ../artifacts/kernel.config
+      - name: Compile kernel
+        working-directory: kernel
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" HOSTCC="gcc -fcommon" zImage 2>&1 | tee ../logs/kernel-build.log
+          make -j"$(nproc)" HOSTCC="gcc -fcommon" dtbs 2>&1 | tee ../logs/dtb-build.log
+      - name: Collect and verify build outputs
+        working-directory: kernel
+        run: |
+          set -o pipefail
+          test -s arch/arm/boot/zImage
+          cp arch/arm/boot/zImage System.map ../artifacts/
+          make -s kernelrelease > ../artifacts/kernel-release.txt
+          find arch/arm/boot/dts -type f -name '*.dtb' -print | tee ../artifacts/dtb-list.txt
+          test -s ../artifacts/dtb-list.txt
+          tar -czf ../artifacts/device-trees.tar.gz -T ../artifacts/dtb-list.txt
+          file ../artifacts/zImage vmlinux
+          "${CROSS_COMPILE}readelf" -h vmlinux | tee ../artifacts/elf-header.txt
+          grep -q 'ELF32' ../artifacts/elf-header.txt
+          (cd ../artifacts && sha256sum zImage System.map kernel.config device-trees.tar.gz > SHA256SUMS)
+      - name: Upload kernel artifacts (not flashable)
+        uses: actions/upload-artifact@v4
+        with:
+          name: j5lte-kernel-v0.1-raw
+          path: artifacts/
+          if-no-files-found: error
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: j5lte-build-logs
+          path: logs/
+          if-no-files-found: warn
