@@ -35,6 +35,14 @@ jobs:
           printf '\nccflags-y += -I$(src)\n' >> "$p/Makefile"
           git diff --check
           git diff -- "$p/Makefile" | tee ../artifacts/build-fixes.patch
+      - name: Fix Samsung panel header search path
+        working-directory: kernel
+        run: |
+          p=drivers/video/msm/mdss/samsung/S6D7AA0X62_BV050HDM
+          test -f "$p/ss_dsi_panel_S6D7AA0X62_BV050HDM.h"
+          printf '\nccflags-y += -I$(src)\n' >> "$p/Makefile"
+          git diff --check
+          git diff | tee ../artifacts/build-fixes.patch
       - name: Configure J5 LTE kernel
         working-directory: kernel
         run: |
