@@ -27,6 +27,14 @@ jobs:
           git -C kernel rev-parse HEAD | tee artifacts/kernel-commit.txt
           git -C toolchain rev-parse HEAD | tee artifacts/toolchain-commit.txt
           toolchain/bin/arm-linux-androideabi-gcc --version | tee artifacts/compiler.txt
+      - name: Fix camera CSID header search path
+        working-directory: kernel
+        run: |
+          p=drivers/media/platform/msm/camera_v2_j5/sensor/csid
+          test -f "$p/msm_csid.h"
+          printf '\nccflags-y += -I$(src)\n' >> "$p/Makefile"
+          git diff --check
+          git diff -- "$p/Makefile" | tee ../artifacts/build-fixes.patch
       - name: Configure J5 LTE kernel
         working-directory: kernel
         run: |
