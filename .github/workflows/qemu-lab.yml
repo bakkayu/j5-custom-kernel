@@ -1,0 +1,87 @@
+name: J5 ARM decompression laboratory
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - dev/qemu-kernel-lab
+    paths:
+      - '.github/workflows/qemu-lab.yml'
+      - 'lab/**'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install isolated ARM emulator and assembler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm binutils-arm-linux-gnueabihf
+          qemu-system-arm --version
+          qemu-system-arm -machine help | grep vexpress-a15
+      - name: Download exact experimental v0.1 build
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47516422259'
+          name: j5lte-kernel-v0.1-raw
+          path: v01
+      - name: Download exact v0.2 build
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47571389124'
+          name: j5lte-kernel-v0.2-module-baseline-raw
+          path: v02
+      - name: Verify archived artifact hashes and assemble controls
+        run: |
+          (cd v01 && sha256sum -c SHA256SUMS)
+          (cd v02 && sha256sum -c SHA256SUMS)
+          cat > lab/control.S <<'EOF'
+          .syntax unified
+          .arm
+          .text
+          .global _start
+          _start:
+            ldr r0, =0x80008000
+            ldr r1, =0x4a354c42
+            str r1, [r0]
+          loop:
+            b loop
+            .ltorg
+          EOF
+          cat > lab/boot.S <<'EOF'
+          .syntax unified
+          .arm
+          .text
+          .global _start
+          _start:
+            mov r0, #0
+            mvn r1, #0
+            mov r2, #0
+            ldr pc, =0x84000000
+            .ltorg
+          EOF
+          for stub in control boot; do
+            arm-linux-gnueabihf-as -march=armv7-a -o "lab/$stub.o" "lab/$stub.S"
+            arm-linux-gnueabihf-objcopy -O binary -j .text "lab/$stub.o" "lab/$stub.bin"
+            arm-linux-gnueabihf-objdump -d "lab/$stub.o"
+          done
+          python3 -m py_compile lab/probe.py
+      - name: Execute ARM positive control and compare actual unmodified zImages
+        run: |
+          mkdir -p lab-results
+          qemu-system-arm --version > lab-results/qemu-version.txt
+          python3 -u lab/probe.py
+      - name: Archive observations (not flashable)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: j5-arm-decompression-lab-report
+          path: lab-results/
+          if-no-files-found: warn
