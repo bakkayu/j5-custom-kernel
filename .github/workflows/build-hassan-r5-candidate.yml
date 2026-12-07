@@ -1,0 +1,94 @@
+name: J5 HassanSardar R5 candidate (raw only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-hassan-r5-candidate.yml'
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      ARCH: arm
+      KERNEL_REV: c4971412ad12d41c4c8bbb08fe95e88e87b107a3
+      TOOLCHAIN_REV: 48ef1e67aa261116d2c244a52a30b8ba044399ff
+      DEFCONFIG: lineageos_j5nlte_defconfig
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host dependencies
+        run: |
+          mkdir -p artifacts logs
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libncurses-dev libelf-dev
+      - name: Fetch exact source and toolchain
+        run: |
+          set -euxo pipefail
+          git init kernel
+          git -C kernel remote add origin https://github.com/HassanSardar/kernel_samsung_j5lte.git
+          git -C kernel fetch --depth 1 origin "$KERNEL_REV"
+          git -C kernel checkout --detach FETCH_HEAD
+          test "$(git -C kernel rev-parse HEAD)" = "$KERNEL_REV"
+          git init toolchain
+          git -C toolchain remote add origin https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9.git
+          git -C toolchain fetch --depth 1 origin "$TOOLCHAIN_REV"
+          git -C toolchain checkout --detach FETCH_HEAD
+          test "$(git -C toolchain rev-parse HEAD)" = "$TOOLCHAIN_REV"
+          prefix="$GITHUB_WORKSPACE/toolchain/bin/arm-linux-androideabi-"
+          echo "CROSS_COMPILE=$prefix" >> "$GITHUB_ENV"
+          {
+            echo "source=$KERNEL_REV"
+            echo "toolchain=$TOOLCHAIN_REV"
+            echo "defconfig=$DEFCONFIG"
+            echo "CROSS_COMPILE=$prefix"
+            echo 'CC override: direct GCC (legacy wrapper requires Python 2); HOSTCC=gcc -fcommon'
+            "${prefix}gcc" -v
+            "${prefix}as" --version
+            "${prefix}ld" --version
+            "${prefix}objdump" --version
+            gcc --version
+            sha256sum "${prefix}gcc" "${prefix}as" "${prefix}ld" "${prefix}objdump"
+          } 2>&1 | tee artifacts/provenance.txt
+      - name: Configure original R5 defconfig without editing it
+        working-directory: kernel
+        run: |
+          set -euxo pipefail
+          make ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" CC="${CROSS_COMPILE}gcc" HOSTCC="gcc -fcommon" "$DEFCONFIG" 2>&1 | tee ../logs/configure.log
+          grep -qx CONFIG_ARCH_MSM8916=y .config
+          grep -qx CONFIG_MACH_J5NLTE_EUR_OPEN=y .config
+          grep -qx CONFIG_MSM_KGSL=y .config
+          cp .config ../artifacts/kernel.config
+          sha256sum .config arch/arm/configs/"$DEFCONFIG" | tee ../artifacts/config-sha256.txt
+      - name: Compile unpatched candidate
+        working-directory: kernel
+        run: |
+          set -euxo pipefail
+          make -j"$(nproc)" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" CC="${CROSS_COMPILE}gcc" HOSTCC="gcc -fcommon" zImage 2>&1 | tee ../logs/kernel-build.log
+          make -j"$(nproc)" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" CC="${CROSS_COMPILE}gcc" HOSTCC="gcc -fcommon" dtbs 2>&1 | tee ../logs/dtb-build.log
+          test -s arch/arm/boot/zImage
+          cp arch/arm/boot/zImage System.map ../artifacts/
+          make -s ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" CC="${CROSS_COMPILE}gcc" HOSTCC="gcc -fcommon" kernelrelease > ../artifacts/kernel-release.txt
+          "${CROSS_COMPILE}readelf" -h vmlinux | tee ../artifacts/elf-header.txt
+          grep -q ELF32 ../artifacts/elf-header.txt
+          find arch/arm/boot/dts -type f -name '*.dtb' -print | tee ../artifacts/dtb-list.txt
+          test -s ../artifacts/dtb-list.txt
+          tar -czf ../artifacts/device-trees.tar.gz -T ../artifacts/dtb-list.txt
+          git diff --exit-code
+          (cd ../artifacts && sha256sum zImage System.map kernel.config device-trees.tar.gz > SHA256SUMS)
+          printf '%s\n' 'NOT FLASHABLE. R5 J5NLTE candidate, NOT identified as exact ByeBye or verified for SM-J500M. No boot.img generated. KGSL patch not applied.' > ../artifacts/NOT-FLASHABLE.txt
+      - name: Upload raw candidate and provenance
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hassan-r5-candidate-NOT-FLASHABLE
+          path: artifacts/
+          if-no-files-found: warn
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hassan-r5-build-logs
+          path: logs/
+          if-no-files-found: warn
