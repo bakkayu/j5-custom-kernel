@@ -1,0 +1,13 @@
+diff --git a/drivers/gpu/msm/adreno_dispatch.c b/drivers/gpu/msm/adreno_dispatch.c
+--- a/drivers/gpu/msm/adreno_dispatch.c
++++ b/drivers/gpu/msm/adreno_dispatch.c
+@@ -929,7 +929,8 @@
+ 
+ 	/* Wait for room in the context queue */
+ 
+-	while (drawctxt->queued >= _context_cmdqueue_size) {
++	while (drawctxt->queued >= _context_cmdqueue_size &&
++			!kgsl_context_invalid(&drawctxt->base)) {
+ 		trace_adreno_drawctxt_sleep(drawctxt);
+ 		spin_unlock(&drawctxt->lock);
+ 
