@@ -58,3 +58,9 @@ Atualizado em 06/12/2026 (BRT). Registro técnico permanente do projeto; atualiz
 - Nenhum acesso físico ao aparelho ou backup nesta etapa. Não gerar boot.img nem flash antes de validar variante, componentes e backup. Próximo teste A/B físico somente após baseline compatível, autorização e backup restaurável.
 
 - Run confirmado: [47739527375](https://github.com/bakkayu/j5-custom-kernel/actions/runs/47739527375), job 146367272838. Última consulta: dependências, fetch fixado e configuração concluídos com sucesso; compilação em andamento. Resultado final ainda pendente. O patch KGSL permanece somente como arquivo separado.
+
+### Resultado do build R5 — 06/12/2026 (BRT)
+
+- Run 47739527375 concluído com sucesso; zImage, DTBs e ELF32 ARM validados pelo workflow. Artefato [hassan-r5-candidate-NOT-FLASHABLE](https://github.com/bakkayu/j5-custom-kernel/actions/runs/47739527375/artifacts/16026095096), 7.004.884 bytes (ZIP); [logs](https://github.com/bakkayu/j5-custom-kernel/actions/runs/47739527375/artifacts/16026095104).
+- Logs confirmam GCC 4.9 20150123, GNU as/objdump 2.25.51.20141117, e o executável arm-linux-androideabi-ld reporta **GNU gold 1.11 (Binutils 2.25.51.20141117)**. Host GCC 11.4.0. Não confundir ld padrão com ld.bfd. Verificar eventual override de LD no Kbuild antes de atribuir o linker efetivo do vmlinux.
+- SHA-256 da .config e do defconfig de origem idênticos: 795d400bbc25b52777a3cd39c125fcba085ee163064bc5a8c0b40fc332f20141. DTBs gerados: msm8916-sec-j5nlte-eur-r04.dtb e msm8916-sec-j5nlte-eur-r05.dtb. Nenhum DTB J5LTE LTN identificado nessa build. Não empacotar para J500M antes de comparar IDs/compatibilidade com DTB do backup original. Patch KGSL ainda não aplicado. Nenhum teste físico, boot.img ou gravação realizada.
